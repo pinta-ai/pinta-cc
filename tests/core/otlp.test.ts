@@ -20,14 +20,17 @@ describe('buildOtlpPayload (v1.2.0 — generic)', () => {
       },
       traceId: '01HQXM7Y9YZJ8MK7Z6P3X1V8R0',
     });
-    const encoded = payload.resourceSpans[0].scopeSpans[0].spans[0].attributes.find((a) => a.key === 'pinta.facts');
-    const facts = JSON.parse(String(Object.values(encoded?.value ?? {})[0]));
-    expect(facts.items).toMatchObject([
-      { secrets: { count: 1, origins: ['attributes'] } },
-      { secrets: { count: 1, origins: ['toolOutput'] } },
-    ]);
-    expect(JSON.stringify(payload)).not.toContain(inputKey);
-    expect(JSON.stringify(payload)).not.toContain(outputKey);
+    const attrs = payload.resourceSpans[0].scopeSpans[0].spans[0].attributes;
+    // Core no longer detects or masks: no facts, the original text is present,
+    // and the manager is told how to mask through `pinta.mask_hints`.
+    expect(attrs.find((a) => a.key === 'pinta.facts')).toBeUndefined();
+    expect(attrs.find((a) => a.key === 'pinta.credential_matches')).toBeUndefined();
+    const encoded = attrs.find((a) => a.key === 'pinta.mask_hints');
+    const hints = JSON.parse(String(Object.values(encoded?.value ?? {})[0]));
+    expect(hints.v).toBe(1);
+    expect(hints.skip).toContain('cc.session_id');
+    expect(JSON.stringify(payload)).toContain(inputKey);
+    expect(JSON.stringify(payload)).toContain(outputKey);
   });
 
   it('produces resourceSpans with one span per call', () => {

@@ -42,26 +42,15 @@ function span(payload: OtlpPayload) {
 function expectOriginalAttributesAndProvenance(judged: OtlpPayload, sent: OtlpPayload) {
   const before = attributes(judged);
   const after = attributes(sent);
-  for (const [key, value] of Object.entries(before))
-    if (key !== "pinta.facts") expect(after[key]).toEqual(value);
-  const originalFacts = JSON.parse(String(before["pinta.facts"]));
-  const storedFacts = JSON.parse(String(after["pinta.facts"]));
-  expect({
-    ...storedFacts,
-    items: storedFacts.items.map((item: Record<string, unknown>) => {
-      const { evidence, ...fact } = item;
-      expect(evidence).toEqual({ ruleId: "bearer_token" });
-      return fact;
-    }),
-  }).toEqual(originalFacts);
-  expect(before["pinta.credential_matches"]).toBeUndefined();
-  expect(JSON.parse(String(after["pinta.credential_matches"]))).toMatchObject({
-    version: 1, coordinateSpace: "original_attribute_utf16", complete: true,
-    items: expect.arrayContaining([expect.objectContaining({
-      attribute: "cc.tool_response", pattern: "bearer_token",
-      start: expect.any(Number), end: expect.any(Number),
-    })]),
-  });
+  for (const [key, value] of Object.entries(before)) expect(after[key]).toEqual(value);
+  // Core no longer detects or masks: no facts / credential matches, only mask hints.
+  for (const bag of [before, after]) {
+    expect(bag["pinta.facts"]).toBeUndefined();
+    expect(bag["pinta.credential_matches"]).toBeUndefined();
+  }
+  const hints = JSON.parse(String(before["pinta.mask_hints"]));
+  expect(hints.bash).toEqual(expect.arrayContaining(["cc.tool_input", "cc.tool_response"]));
+  expect(hints.output).toContain("cc.tool_response");
 }
 
 function attributes(payload: OtlpPayload) {
@@ -251,10 +240,11 @@ describe("handlePostToolUse — native output enforcement", () => {
     const queued = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(queued).toHaveLength(1);
     const sent = queued[0].payload;
-    // The judged span was already redacted by the ordinary pipeline; attachGuard
-    // must not add the raw match back, under any key.
-    expect(JSON.stringify(judged)).not.toContain(SENSITIVE);
-    expect(JSON.stringify(sent)).not.toContain(SENSITIVE);
+    // The judged span carries the original text (the manager masks it); attachGuard
+    // must not add a second copy of the match under any other key.
+    expect(JSON.stringify(judged)).toContain(SENSITIVE);
+    expect(JSON.stringify(sent)).toContain(SENSITIVE);
+    expect(JSON.stringify(sent).split(SENSITIVE).length).toBe(JSON.stringify(judged).split(SENSITIVE).length);
     expect(Object.keys(attributes(sent)).some((key) => /redaction|output_action|evaluation/i.test(key))).toBe(false);
     expect(JSON.stringify(sent)).not.toContain("CREDENTIAL");
     expect(JSON.stringify(sent)).not.toContain(EVALUATION_ID);
@@ -359,8 +349,8 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(span(sent).spanId).toBe(span(judged).spanId);
     expect(span(sent).traceId).toBe(span(judged).traceId);
     expectOriginalAttributesAndProvenance(judged, sent);
-    expect(attributes(judged)["cc.tool_response"]).toContain("[REDACTED:bearer_token]");
-    expect(JSON.stringify(judged)).not.toContain(SENSITIVE);
+    expect(attributes(judged)["cc.tool_response"]).toContain(SENSITIVE);
+    expect(attributes(judged)["cc.tool_response"]).not.toContain("[REDACTED");
     expect(attributes(sent)["cc.tool_response"]).toBe(attributes(judged)["cc.tool_response"]);
     expect(attributes(sent)["cc.tool_input"]).toBe(attributes(judged)["cc.tool_input"]);
     expect(attributes(sent)["cc.tool_response"]).not.toContain("Pinta withheld");
