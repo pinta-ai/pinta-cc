@@ -181,7 +181,10 @@ function assertEvidence(result, decision, failOpenReason) {
   }
   if (result.event.hook_event_name === "PostToolUse") {
     assert.ok(before["cc.tool_response"].includes(canary));
-    assert.ok(before["cc.tool_response"].includes("[REDACTED:bearer_token]"));
+    // Core 0.13 sends the original text; the manager masks it.
+    assert.ok(before["cc.tool_response"].includes(sensitive));
+    assert.ok(!before["cc.tool_response"].includes("[REDACTED"));
+    assert.ok(JSON.parse(before["pinta.mask_hints"]).output.includes("cc.tool_response"));
     assert.equal(after["pinta.guard.target"], "tool_output");
   } else if (result.event.hook_event_name === "PostToolBatch") {
     assert.ok(before["cc.tool_calls"].includes(canary));
@@ -190,8 +193,15 @@ function assertEvidence(result, decision, failOpenReason) {
   } else {
     assert.equal(after["pinta.guard.target"], undefined);
   }
-  assert.ok(!JSON.stringify(judged[0]).includes(sensitive));
-  assert.ok(!JSON.stringify(sent[0]).includes(sensitive));
+  // The judged span carries the original text; the sent/queued span must not add
+  // a second copy of the matched value (guard metadata never carries it).
+  const copies = (payload) => JSON.stringify(payload).split(sensitive).length - 1;
+  assert.equal(copies(sent[0]), copies(judged[0]));
+  for (const bag of [before, after]) {
+    assert.equal(bag["pinta.facts"], undefined, "Core 0.13 emits no pinta.facts");
+    assert.equal(bag["pinta.credential_matches"], undefined);
+    assert.equal(JSON.parse(bag["pinta.mask_hints"]).v, 1);
+  }
   assert.ok(!Object.keys(before).some((key) => key.startsWith("pinta.guard.")));
   assert.equal(after["cc.tool_response"], before["cc.tool_response"]);
   assert.equal(after["pinta.guard.decision"], decision);
@@ -199,30 +209,6 @@ function assertEvidence(result, decision, failOpenReason) {
   assert.equal(after["pinta.client.op"], "guard");
   assert.equal(typeof after["pinta.client.rtt_ms"], "number");
   const original = structuredClone(sent[0]);
-  if (after["pinta.credential_matches"]) {
-    assert.equal(before["pinta.credential_matches"], undefined);
-    const locations = JSON.parse(after["pinta.credential_matches"]);
-    assert.equal(locations.version, 1);
-    assert.equal(locations.coordinateSpace, "original_attribute_utf16");
-    assert.equal(locations.complete, true);
-    assert.ok(locations.items.length > 0);
-    for (const item of locations.items) {
-      assert.deepEqual(Object.keys(item).sort(), ["attribute", "end", "pattern", "start"]);
-      assert.equal(item.attribute, "cc.tool_response");
-      assert.equal(item.pattern, "bearer_token");
-      assert.ok(Number.isInteger(item.start) && item.start >= 0);
-      assert.ok(Number.isInteger(item.end) && item.end > item.start);
-    }
-  }
-  const storedFacts = span(original).attributes.find((attr) => attr.key === "pinta.facts");
-  if (storedFacts && before["pinta.facts"]) {
-    const facts = JSON.parse(storedFacts.value.stringValue);
-    for (const item of facts.items) {
-      assert.deepEqual(item.evidence, { ruleId: "bearer_token" });
-      delete item.evidence;
-    }
-    storedFacts.value.stringValue = JSON.stringify(facts);
-  }
   span(original).attributes = span(original).attributes.filter(
     (attr) => !attr.key.startsWith("pinta.guard.") && !attr.key.startsWith("pinta.client.") &&
       attr.key !== "pinta.credential_matches",
@@ -402,7 +388,14 @@ try {
     assert.equal(failedTelemetry.stdout, "");
     assertEvidence(failedTelemetry, "allow");
     assert.equal(failedTelemetry.queued.length, 1);
-    assert.deepEqual(failedTelemetry.queued[0].payload, requests(failedTelemetry, "/v1/traces")[0]);
+    // Core 0.13 queues an undeliverable span without its text (PTA-1065): same
+    // trace/span ids, no original text left on disk (the canary only appears in the
+    // guard rule name, which is metadata).
+    const attempted = requests(failedTelemetry, "/v1/traces")[0];
+    const queuedSpan = span(failedTelemetry.queued[0].payload);
+    assert.equal(queuedSpan.spanId, span(attempted).spanId);
+    assert.equal(queuedSpan.traceId, span(attempted).traceId);
+    assert.ok(!JSON.stringify(failedTelemetry.queued[0].payload).includes(sensitive));
     assertFlushed(failedTelemetry, await run(entry, endpoint, { home: failedTelemetry.home, hook: "SessionEnd" }));
 
     for (const hook of [
