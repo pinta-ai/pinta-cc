@@ -231,7 +231,7 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(event).toEqual(original);
   });
 
-  it("never copies the manager's redactions onto the queued span", async () => {
+  it("keeps originals and manager redactions out of the disk queue", async () => {
     guardReply = async () => maskResponse();
 
     await handlePostToolUse(event, config);
@@ -239,7 +239,7 @@ describe("handlePostToolUse — native output enforcement", () => {
     const judged = requests[0].payload;
     const queued = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(queued).toHaveLength(1);
-    const sent = queued[0].payload;
+    const sent = vi.mocked(shared.deferPayload).mock.calls[0][0];
     // The judged span carries the original text (the manager masks it); attachGuard
     // must not add a second copy of the match under any other key.
     expect(JSON.stringify(judged)).toContain(SENSITIVE);
@@ -258,6 +258,13 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(added.every((key) => key.startsWith("pinta.guard.") || key.startsWith("pinta.client.") ||
       key === "pinta.credential_matches")).toBe(true);
     expectOriginalAttributesAndProvenance(judged, sent);
+    expect(JSON.stringify(queued)).not.toContain(SENSITIVE);
+    expect(JSON.stringify(queued)).not.toContain(CANARY);
+    expect(JSON.stringify(queued)).not.toContain(EVALUATION_ID);
+    expect(attributes(queued[0].payload)).toMatchObject({
+      "pinta.guard.decision": "deny",
+      "pinta.source.content_withheld": true,
+    });
   });
 
   it.each([
@@ -329,7 +336,7 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(shared.sendPayload).not.toHaveBeenCalled();
   });
 
-  it("judges and queues the same original redaction-aware span, with output-target guard metadata", async () => {
+  it("judges the original once and queues content-withheld evidence with the same identifiers", async () => {
     await handlePostToolUse(event, config);
 
     const built = vi.mocked(shared.buildEventPayload).mock.results[0].value as OtlpPayload;
@@ -344,10 +351,13 @@ describe("handlePostToolUse — native output enforcement", () => {
     const queued = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(queued).toHaveLength(1);
     expect(queued[0].savedAt).toEqual(expect.any(String));
-    const sent = queued[0].payload;
+    const sent = vi.mocked(shared.deferPayload).mock.calls[0][0];
     expect(sent).toEqual(built);
-    expect(span(sent).spanId).toBe(span(judged).spanId);
-    expect(span(sent).traceId).toBe(span(judged).traceId);
+    expect(span(queued[0].payload).spanId).toBe(span(judged).spanId);
+    expect(span(queued[0].payload).traceId).toBe(span(judged).traceId);
+    expect(JSON.stringify(queued)).not.toContain(SENSITIVE);
+    expect(JSON.stringify(queued)).not.toContain(CANARY);
+    expect(attributes(queued[0].payload)["pinta.source.content_withheld"]).toBe(true);
     expectOriginalAttributesAndProvenance(judged, sent);
     expect(attributes(judged)["cc.tool_response"]).toContain(SENSITIVE);
     expect(attributes(judged)["cc.tool_response"]).not.toContain("[REDACTED");
@@ -470,6 +480,8 @@ describe("handlePostToolUse — native output enforcement", () => {
     const collected = requests.filter((request) => request.url === TRACES_ENDPOINT);
     expect(collected).toHaveLength(2);
     expect(collected[0].payload.resourceSpans).toEqual(pending.flatMap((entry) => entry.payload.resourceSpans));
+    expect(JSON.stringify(collected[0].payload)).not.toContain(CANARY);
+    expect(JSON.stringify(collected[0].payload)).not.toContain(SENSITIVE);
     expect(attributes(collected[1].payload)["pinta.guard.decision"]).toBe("allow");
     expect(queue.readAll()).toEqual([]);
     expect(fs.existsSync(path.join(config.pluginData, "failed-spans.jsonl"))).toBe(false);
@@ -535,12 +547,18 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(queued).toHaveLength(1);
     expect(span(queued[0].payload).spanId).toBe(span(judged).spanId);
     expect(span(queued[0].payload).traceId).toBe(span(judged).traceId);
-    expect(span(queued[0].payload).attributes).toEqual(expect.arrayContaining(span(judged).attributes));
-    expect(attributes(queued[0].payload)).toMatchObject({
+    const deferred = vi.mocked(shared.deferPayload).mock.calls[0][0];
+    expect(span(deferred).attributes).toEqual(expect.arrayContaining(span(judged).attributes));
+    expect(attributes(deferred)).toMatchObject({
       "pinta.guard.decision": "deny",
       "pinta.guard.target": "tool_output",
       "cc.tool_calls": JSON.stringify(batch.tool_calls),
     });
+    expect(attributes(queued[0].payload)).toMatchObject({
+      "pinta.guard.decision": "deny",
+      "pinta.source.content_withheld": true,
+    });
+    expect(JSON.stringify(queued)).not.toContain(CANARY);
     expect(shared.sendPayload).not.toHaveBeenCalled();
   });
 
@@ -565,11 +583,13 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(shared.sendPayload).not.toHaveBeenCalled();
     const queued = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(queued).toHaveLength(1);
-    expect(attributes(queued[0].payload)).toMatchObject({
+    expect(attributes(vi.mocked(shared.deferPayload).mock.calls[0][0])).toMatchObject({
       "cc.hook": "PostToolBatch",
       "pinta.guard.decision": "deny",
       "pinta.guard.target": "tool_output",
     });
+    expect(attributes(queued[0].payload)["pinta.source.content_withheld"]).toBe(true);
+    expect(JSON.stringify(queued)).not.toContain(CANARY);
   });
 
   it.each(["ALLOW", "REVIEW"])("preserves %s on batch output without a response", async (decision) => {

@@ -10,7 +10,7 @@ function payload() {
   return buildPayload({
     traceId: "01HQXM7Y9YZJ8MK7Z6P3X1V8R0",
     spanName: "cc.post_tool_use",
-    attributes: [{ key: "cc.tool_response", value: { stringValue: "[REDACTED:bearer_token]" } }],
+    attributes: [{ key: "cc.tool_response", value: { stringValue: "DEFERRED_OUTPUT_CANARY" } }],
     resource: [],
     scope: { name: "pinta-cc", version: "0.0.0" },
   });
@@ -45,13 +45,25 @@ describe("deferPayload", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  it("persists the original payload in the existing core queue format without network IO", () => {
+  it("persists only content-withheld evidence in the core queue without network IO", () => {
     const original = payload();
     deferPayload(original, config);
 
     const file = path.join(config.pluginData, "failed-spans.jsonl");
     const entry = JSON.parse(fs.readFileSync(file, "utf8"));
-    expect(entry).toEqual({ savedAt: expect.any(String), payload: original });
+    expect(entry.savedAt).toEqual(expect.any(String));
+    const originalSpan = original.resourceSpans[0].scopeSpans[0].spans[0];
+    const queuedSpan = entry.payload.resourceSpans[0].scopeSpans[0].spans[0];
+    expect(queuedSpan).toMatchObject({
+      traceId: originalSpan.traceId,
+      spanId: originalSpan.spanId,
+      name: "pinta.source.content_withheld",
+    });
+    expect(queuedSpan.attributes).toContainEqual({
+      key: "pinta.source.content_withheld", value: { boolValue: true },
+    });
+    expect(JSON.stringify(entry)).not.toContain("DEFERRED_OUTPUT_CANARY");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(new DiskRetryQueue(config.pluginData, "pinta-cc").readAll()).toEqual([entry]);
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
@@ -88,8 +100,12 @@ describe("deferPayload", () => {
 
     const pending = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     if (excess === 0) {
-      expect(pending.map((entry) => entry.payload)).toEqual([original]);
-      expect(errors).toEqual([]);
+      expect(pending).toHaveLength(1);
+      expect(pending[0].payload.resourceSpans[0].scopeSpans[0].spans[0].spanId)
+        .toBe(original.resourceSpans[0].scopeSpans[0].spans[0].spanId);
+      expect(JSON.stringify(pending)).not.toContain("DEFERRED_OUTPUT_CANARY");
+      expect(errors.join("")).toContain("[pinta-cc] retry queued with source content withheld");
+      expect(errors.join("")).not.toContain("DEFERRED_OUTPUT_CANARY");
     } else {
       expect(pending).toEqual([]);
       expect(fs.existsSync(config.pluginData)).toBe(false);
@@ -113,8 +129,10 @@ describe("deferPayload", () => {
 
     const pending = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(pending).toHaveLength(1000);
-    expect(pending[0]).toEqual(entries[1]);
-    expect(pending.at(-1)?.payload).toEqual(latest);
+    expect(pending[0].savedAt).toBe(entries[1].savedAt);
+    expect(pending.at(-1)?.payload.resourceSpans[0].scopeSpans[0].spans[0].spanId)
+      .toBe(latest.resourceSpans[0].scopeSpans[0].spans[0].spanId);
+    expect(JSON.stringify(pending)).not.toContain("DEFERRED_OUTPUT_CANARY");
     expect(errors.join("")).toContain("[pinta-cc] retry-queue full, dropping 1 oldest entries");
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });

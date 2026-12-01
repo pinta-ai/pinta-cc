@@ -185,26 +185,39 @@ function assertEvidence(result, decision, failOpenReason) {
     assert.ok(before["cc.tool_response"].includes(sensitive));
     assert.ok(!before["cc.tool_response"].includes("[REDACTED"));
     assert.ok(JSON.parse(before["pinta.mask_hints"]).output.includes("cc.tool_response"));
-    assert.equal(after["pinta.guard.target"], "tool_output");
   } else if (result.event.hook_event_name === "PostToolBatch") {
     assert.ok(before["cc.tool_calls"].includes(canary));
-    assert.equal(after["cc.tool_calls"], before["cc.tool_calls"]);
-    assert.equal(after["pinta.guard.target"], "tool_output");
-  } else {
-    assert.equal(after["pinta.guard.target"], undefined);
   }
-  // The judged span carries the original text; the sent/queued span must not add
-  // a second copy of the matched value (guard metadata never carries it).
-  const copies = (payload) => JSON.stringify(payload).split(sensitive).length - 1;
-  assert.equal(copies(sent[0]), copies(judged[0]));
-  for (const bag of [before, after]) {
+  assert.ok(!Object.keys(before).some((key) => key.startsWith("pinta.guard.")));
+  assert.equal(after["pinta.guard.decision"], decision);
+  assert.equal(span(sent[0]).traceId, span(judged[0]).traceId);
+  assert.equal(span(sent[0]).spanId, span(judged[0]).spanId);
+  for (const bag of decision === "deny" ? [before] : [before, after]) {
     assert.equal(bag["pinta.facts"], undefined, "Core 0.13 emits no pinta.facts");
     assert.equal(bag["pinta.credential_matches"], undefined);
     assert.equal(JSON.parse(bag["pinta.mask_hints"]).v, 1);
   }
-  assert.ok(!Object.keys(before).some((key) => key.startsWith("pinta.guard.")));
+  for (const entry of result.queued) {
+    assert.ok(!JSON.stringify(entry).includes(sensitive));
+    assert.ok(!JSON.stringify(entry).includes(canary));
+    assert.ok(span(entry.payload).attributes.some(
+      (attr) => attr.key === "pinta.source.content_withheld" && attr.value.boolValue === true,
+    ));
+  }
+  if (decision === "deny") {
+    assert.equal(span(sent[0]).name, "pinta.source.content_withheld");
+    assert.deepEqual(sent[0].resourceSpans[0].resource.attributes, []);
+    return;
+  }
+  assert.equal(after["pinta.guard.target"],
+    ["PostToolUse", "PostToolBatch"].includes(result.event.hook_event_name) ? "tool_output" : undefined);
+  if (result.event.hook_event_name === "PostToolBatch") {
+    assert.equal(after["cc.tool_calls"], before["cc.tool_calls"]);
+  }
+  // A normal send preserves the judged evidence without another copy in guard metadata.
+  const copies = (payload) => JSON.stringify(payload).split(sensitive).length - 1;
+  assert.equal(copies(sent[0]), copies(judged[0]));
   assert.equal(after["cc.tool_response"], before["cc.tool_response"]);
-  assert.equal(after["pinta.guard.decision"], decision);
   assert.equal(after["pinta.guard.fail_open_reason"], failOpenReason);
   assert.equal(after["pinta.client.op"], "guard");
   assert.equal(typeof after["pinta.client.rtt_ms"], "number");
@@ -223,7 +236,9 @@ function assertFlushed(pending, later) {
   assert.equal(collected.length, 2, "flush the backlog, then send the later hook's span");
   assert.deepEqual(collected[0], {
     resourceSpans: pending.queued.flatMap((entry) => entry.payload.resourceSpans),
-  }, "deferred original evidence and span IDs must survive a fresh hook process");
+  }, "content-withheld evidence and span IDs must survive a fresh hook process");
+  assert.ok(!JSON.stringify(collected[0]).includes(sensitive));
+  assert.ok(!JSON.stringify(collected[0]).includes(canary));
   assert.equal(attributes(collected[1])["cc.hook"], "SessionEnd");
   assert.deepEqual(later.queued, []);
   assert.equal(fs.existsSync(later.queuePath), false);
@@ -389,8 +404,7 @@ try {
     assertEvidence(failedTelemetry, "allow");
     assert.equal(failedTelemetry.queued.length, 1);
     // Core 0.13 queues an undeliverable span without its text (PTA-1065): same
-    // trace/span ids, no original text left on disk (the canary only appears in the
-    // guard rule name, which is metadata).
+    // trace/span ids, no original text or free-form guard metadata left on disk.
     const attempted = requests(failedTelemetry, "/v1/traces")[0];
     const queuedSpan = span(failedTelemetry.queued[0].payload);
     assert.equal(queuedSpan.spanId, span(attempted).spanId);
@@ -412,7 +426,7 @@ try {
       if (!skipped) assert.ok(!Object.keys(attributes(sent[0])).some((key) => key.startsWith("pinta.guard.")));
     }
   }
-  console.log(`[smoke:guard] OK: ${verified} isolated CJS/ESM stdin runs; pre/permission/success/batch DENY exits within 1s despite 4s collector ACK, no collector IO, output DENY withholds or masks without stopping the session, batch DENY never answers, original masked spans queued then flushed, failure diagnostics and non-DENY/lifecycle boundaries`);
+  console.log(`[smoke:guard] OK: ${verified} isolated CJS/ESM stdin runs; pre/permission/success/batch DENY exits within 1s despite 4s collector ACK, no collector IO, output DENY withholds or masks without stopping the session, batch DENY never answers, content-withheld spans queued then flushed, failure diagnostics and non-DENY/lifecycle boundaries`);
 } finally {
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
