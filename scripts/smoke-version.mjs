@@ -109,7 +109,9 @@ function assertRetry(payload, original = guarded.at(-1)) {
   const scope = payload.resourceSpans[0].scopeSpans[0];
   const span = scope.spans[0];
   const judged = original.resourceSpans[0].scopeSpans[0].spans[0];
-  assert.deepEqual(payload.resourceSpans[0].resource.attributes, []);
+  // Core 0.13.0-rc.5 keeps shape-checked resource identity on the metadata-only copy.
+  assert.ok(payload.resourceSpans[0].resource.attributes.every((attr) =>
+    ["service.name", "service.version", "telemetry.sdk.name", "telemetry.sdk.version"].includes(attr.key)));
   assert.equal(scope.scope.name, "pinta-core.retry");
   assert.equal(span.name, "pinta.source.content_withheld");
   assert.equal(span.traceId, judged.traceId);

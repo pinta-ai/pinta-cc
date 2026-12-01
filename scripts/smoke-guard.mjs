@@ -206,7 +206,9 @@ function assertEvidence(result, decision, failOpenReason) {
   }
   if (decision === "deny") {
     assert.equal(span(sent[0]).name, "pinta.source.content_withheld");
-    assert.deepEqual(sent[0].resourceSpans[0].resource.attributes, []);
+    // Core 0.13.0-rc.5 keeps shape-checked resource identity on the metadata-only copy.
+    assert.ok(sent[0].resourceSpans[0].resource.attributes.every((attr) =>
+      ["service.name", "service.version", "telemetry.sdk.name", "telemetry.sdk.version"].includes(attr.key)));
     return;
   }
   assert.equal(after["pinta.guard.target"],
