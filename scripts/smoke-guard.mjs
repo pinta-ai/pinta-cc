@@ -223,10 +223,14 @@ function assertEvidence(result, decision, failOpenReason) {
   assert.equal(after["pinta.guard.fail_open_reason"], failOpenReason);
   assert.equal(after["pinta.client.op"], "guard");
   assert.equal(typeof after["pinta.client.rtt_ms"], "number");
+  // Core 0.14 reports the hook process's own cost (PTA-1030).
+  assert.ok(after["pinta.hook.decision_ms"] > 0);
+  assert.ok(after["pinta.hook.cpu_ms"] > 0);
+  assert.ok(after["pinta.hook.max_rss_bytes"] > 0);
   const original = structuredClone(sent[0]);
   span(original).attributes = span(original).attributes.filter(
     (attr) => !attr.key.startsWith("pinta.guard.") && !attr.key.startsWith("pinta.client.") &&
-      attr.key !== "pinta.credential_matches",
+      !attr.key.startsWith("pinta.hook.") && attr.key !== "pinta.credential_matches",
   );
   assert.deepEqual(original, judged[0], "same original payload, traceId and spanId; no replacement evidence");
 }

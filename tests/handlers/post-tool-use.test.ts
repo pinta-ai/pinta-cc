@@ -256,7 +256,7 @@ describe("handlePostToolUse — native output enforcement", () => {
     });
     const added = span(sent).attributes.slice(span(judged).attributes.length).map((attr) => attr.key);
     expect(added.every((key) => key.startsWith("pinta.guard.") || key.startsWith("pinta.client.") ||
-      key === "pinta.credential_matches")).toBe(true);
+      key.startsWith("pinta.hook.") || key === "pinta.credential_matches")).toBe(true);
     expectOriginalAttributesAndProvenance(judged, sent);
     expect(JSON.stringify(queued)).not.toContain(SENSITIVE);
     expect(JSON.stringify(queued)).not.toContain(CANARY);
