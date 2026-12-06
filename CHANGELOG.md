@@ -2,6 +2,16 @@
 
 All notable changes to pinta-cc are documented here.
 
+## [1.11.6-rc.1] - 2026-12-06
+
+### Changed
+
+- Bundle Core `0.14.0-rc.1` (PTA-1030). A guarded span also carries the hook process's own
+  cost when the guard result is attached: `pinta.hook.decision_ms` (ms since process
+  start), `pinta.hook.cpu_ms` and `pinta.hook.max_rss_bytes`, so the Pinta Manager can
+  report hook cost per tool call. The metadata-only retry copy keeps them. No change to
+  decisions or to what is collected.
+
 ## [1.11.4] - 2026-11-27
 
 ### Changed
