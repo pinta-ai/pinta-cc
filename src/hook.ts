@@ -32,13 +32,12 @@ import { handleSubagent } from "./handlers/subagent.js";
 import { handleStop } from "./handlers/stop.js";
 import { handlePermission } from "./handlers/permission.js";
 import { handleDefault } from "./handlers/default.js";
+import { readHookInput } from "@pinta-ai/core";
 
+// Long string values are cut while streaming, where the span cuts them
+// anyway, so a huge tool output cannot balloon this process.
 async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks).toString("utf-8");
+  return readHookInput(process.stdin);
 }
 
 export async function runHook(): Promise<number> {
