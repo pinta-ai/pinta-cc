@@ -2,6 +2,30 @@
 
 All notable changes to pinta-cc are documented here.
 
+## [1.11.6-rc.5] - 2026-12-18
+
+### Changed
+
+- Each tool result is judged once (PTA-1312). A failed result is now judged at
+  `PostToolUseFailure`, and `PostToolBatch` is recorded without a guard call.
+  Before, the batch re-judged every successful result `PostToolUse` had already
+  judged, so one detection was counted as two DENYs and about one guard call in
+  five repeated an earlier one. The batch was kept for failed results only; the
+  failure event's `error` is the same text the batch carries for that call
+  (measured on Claude Code 2.1.296).
+- No change to what the model sees. Claude Code ignores a hook decision on
+  `PostToolUseFailure`, as the batch has gone unanswered since 1.11.2, so a
+  failed result's verdict is evidence only: `pinta.guard.*` with
+  `pinta.guard.target = "tool_output"` on the failure span, deferred on a DENY.
+
+### Compatibility
+
+- The `PostToolBatch` span is still sent, without `pinta.guard.*`. The Manager
+  masks it before storage as before. Readers that counted batch verdicts will
+  see failed-result verdicts on `PostToolUseFailure` spans instead.
+- A result that reaches the batch without firing `PostToolUse` or
+  `PostToolUseFailure` is no longer judged by the hook. None was observed.
+
 ## [1.11.6-rc.1] - 2026-12-06
 
 ### Changed

@@ -130,10 +130,10 @@ ignore or remove hooks, and this is not an OS sandbox.
 
 ## Tool-output guard and recovery
 
-When `PINTA_GUARD_ENDPOINT` is configured, successful `PostToolUse` and
-`PostToolBatch` events are evaluated through the same guard as `PreToolUse`.
+When `PINTA_GUARD_ENDPOINT` is configured, `PostToolUse` and
+`PostToolUseFailure` events are evaluated through the same guard as `PreToolUse`.
 The adapter first builds the normal redaction-aware OTLP span, including native
-`tool_response` or the batch's `tool_calls` array, and sends
+`tool_response` or the failure's `error`, and sends
 that original payload to the guard. It attaches the verdict to the same span
 before delivery or local deferral, preserving its `traceId`, `spanId`, input and output evidence.
 Every non-null after-tool verdict adds `pinta.guard.target = "tool_output"`:
@@ -144,18 +144,24 @@ this adapter in managed installations. Older readers can interpret every guard
 denial as a prevented tool call rather than a completed tool with denied output.
 The target is retained as original extension metadata.
 
-**Failed results are observation-only.** In native Claude Code 2.1.267,
-`PostToolUseFailure` receives the error but ignores a parsed hook decision;
-the next model request still receives that error. `PostToolBatch` runs before
-the next model call and carries model-facing results for all calls (including
-failed calls), but its `decision: "block"` is a run stop, not a reason the
-model reads (see below), so since 1.11.2 the adapter evaluates and records the
-batch without ever answering it. A batch is a separate native event and
-re-evaluates successful results already checked at `PostToolUse`.
+**Each tool result is judged once.** A successful result is judged at
+`PostToolUse` and a failed one at `PostToolUseFailure`. Native Claude Code
+ignores a parsed hook decision on `PostToolUseFailure` (measured on 2.1.267),
+so a failed result's verdict is recorded but never answered: the next model
+request still receives that error. Its `error` is the same text the batch
+carries for that call (measured on 2.1.296).
 
-The plugin registers `PostToolBatch` for that evidence. Managed/direct
-installations must also register this hook, and the Manager/guard must project
-`cc.tool_calls[].tool_response` as **output**, not interpret the batch's tool
+`PostToolBatch` runs before the next model call and carries the model-facing
+results of every call, with no flag telling a failed call from a successful
+one. Its `decision: "block"` is a run stop, not a reason the model reads (see
+below), so it has not been answered since 1.11.2, and since 1.11.6-rc.5 it is
+not sent to the guard either: every result in it was already judged per tool,
+and judging it again counted one detection twice.
+
+The plugin still registers `PostToolBatch` and records it as a span.
+Managed/direct installations must also register this hook, and the Manager must
+mask `cc.tool_calls[].tool_response` as **output** before storage, not
+interpret the batch's tool inputs as new commands.
 inputs as new commands.
 
 ### What the model receives on an output `DENY`
@@ -214,14 +220,14 @@ the retry queue or stderr.
 not merely feed the model a reason — Claude Code ends the whole turn
 (`PostToolBatch hook stopped continuation`, measured on 2.1.286 and 2.1.296)
 and the user has to prompt again. Every prompt-injection false positive would
-pay that cost, and the batch only re-judges results that `PostToolUse` already
-handled, so since 1.11.2 **a batch DENY never produces a native response**,
-whatever the manager advised (mask, explicit `outputAction: "withhold"`, or
-nothing). The turn continues with the per-tool notice and guidance the model
-already received, and the batch DENY evidence is still deferred to the retry
-queue. Containment of a denied output on Claude Code therefore rests on the
-`PostToolUse` response and on the `PreToolUse` guard catching whatever the
-model attempts next; it is not a turn stop.
+pay that cost, so since 1.11.2 **a batch never produces a native response**,
+and since 1.11.6-rc.5 it is not judged at all: its results were already judged
+at `PostToolUse` or `PostToolUseFailure`. The turn continues with the per-tool
+notice and guidance the model already received. Containment of a denied output
+on Claude Code therefore rests on the `PostToolUse` response and on the
+`PreToolUse` guard catching whatever the model attempts next; it is not a turn
+stop. A denied *failed* result cannot be replaced or withheld: Claude Code
+ignores the hook's answer on `PostToolUseFailure`, so only the evidence is kept.
 
 **Host requirements.** `updatedToolOutput` requires **Claude Code ≥ 2.1.265**,
 works for **built-in tools only** (MCP tool results are not replaced; for those
@@ -238,8 +244,8 @@ Bash `stdout` + `stderr`, Read `file.content`, `content[].text` blocks joined
 with newlines, a plain string, or the JSON of anything else.
 
 **Decided DENYs never wait for collector network IO.** `PreToolUse`,
-`PermissionRequest`, `PostToolUse` and `PostToolBatch` write their native
-response, attach the guard metadata,
+`PermissionRequest`, `PostToolUse` and `PostToolUseFailure` write their native
+response (none for a failed result), attach the guard metadata,
 persist the original redacted span using the existing `DiskRetryQueue`, and
 return without flushing or sending telemetry. Printing JSON first is not
 sufficient: a host timeout while waiting for a collector can invalidate that
@@ -272,8 +278,7 @@ events keep their existing observation behavior, as does the `PreToolUse`
 permission-denial response.
 
 Enforcement requires synchronous hooks and a Claude Code host honoring the
-documented `PostToolUse` decision/`updatedToolOutput` and `PostToolBatch`
-decision contracts. The hook must finish within its host
+documented `PostToolUse` decision/`updatedToolOutput` contract. The hook must finish within its host
 timeout: Claude Code [discards timed-out hook output](https://code.claude.com/docs/en/hooks#timeouts).
 Guard evaluation and local storage must still fit that deadline; removing
 collector IO from decided DENYs does not make those operations instantaneous.
@@ -441,7 +446,7 @@ npm run mock-server   # Generic OTLP collector at http://localhost:3000
 ### Local integration test
 
 `smoke:guard` exercises both built entrypoints with native `PostToolUse`,
-`PostToolBatch`, `PreToolUse` and `PermissionRequest` stdin payloads and isolated
+`PostToolUseFailure`, `PostToolBatch`, `PreToolUse` and `PermissionRequest` stdin payloads and isolated
 HOME/plugin data. It verifies real guard requests,
 fixed/unchanged DENY JSON and zero collector calls with a 1-second hook deadline
 and a 4-second collector ACK delay. Both deny paths retain masked original

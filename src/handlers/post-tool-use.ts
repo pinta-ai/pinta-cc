@@ -29,9 +29,10 @@ export async function handlePostToolUse(
   event: PostToolUseEvent | PostToolUseFailureEvent | PostToolBatchEvent,
   config: PintaConfig,
 ): Promise<number> {
-  if (event.hook_event_name === "PostToolUseFailure") {
-    // Claude ignores a hook decision on this event, and since 1.11.2 the batch
-    // does not gate it either: failed results are observation-only.
+  if (event.hook_event_name === "PostToolBatch") {
+    // The batch never answers (1.11.2) and every result in it was already judged
+    // once, at `PostToolUse` or `PostToolUseFailure`, so it is recorded without
+    // another guard call (PTA-1312). The manager still masks it before storage.
     await emitEvent(event, config);
     return 0;
   }
@@ -81,19 +82,16 @@ export async function handlePostToolUse(
  *   in the text): `decision: "block"` puts the notice in front of the model as
  *   the block reason, and `updatedToolOutput` replaces the original result with
  *   the withheld line so the denied content is not delivered either way.
- * - PostToolBatch never answers (1.11.2). It has no replacement channel and
- *   Claude Code treats its `decision: "block"` as a run stop ("hook stopped
- *   continuation", measured on 2.1.286 and 2.1.296), so even an explicit
- *   `outputAction: "withhold"` ends the user's turn — a cost every injection
- *   false positive would pay. The batch only re-judges results `PostToolUse`
- *   already handled, so the model keeps the per-tool notice and guidance, the
- *   turn goes on, and the batch DENY evidence is still deferred.
+ * - PostToolUseFailure never answers: Claude Code ignores a hook decision on it
+ *   and the model receives the error either way. Its `error` is the same text
+ *   the batch carried as `tool_response` (measured on 2.1.296), so the failed
+ *   result is judged here once and its DENY evidence is deferred (PTA-1312).
  */
 function outputDenialResponse(
-  event: PostToolUseEvent | PostToolBatchEvent,
+  event: PostToolUseEvent | PostToolUseFailureEvent,
   guard: GuardResult,
 ): Record<string, unknown> | null {
-  if (event.hook_event_name === "PostToolBatch") return null;
+  if (event.hook_event_name === "PostToolUseFailure") return null;
 
   const denial = buildOutputDenial({
     original: returnedText(event.tool_response),

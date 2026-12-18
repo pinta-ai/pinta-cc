@@ -82,12 +82,14 @@ async function run(entry, hook, code, endpoint) {
   assert.equal(current.error, undefined);
   const guarded = current.filter((item) => item.url === "/guard/evaluate");
   const relayed = current.filter((item) => item.url === "/v1/traces");
-  assert.equal(guarded.length, 1);
+  // A batch is recorded without a guard call: its results were judged per tool (PTA-1312).
+  const judged = hook !== "PostToolBatch";
+  assert.equal(guarded.length, judged ? 1 : 0);
   assert.equal(relayed.length, 1);
   // Core 0.13 neither detects nor masks: the original text goes out with
   // `pinta.mask_hints`, and the manager masks it. No facts, no match locations.
   const key = hook === "PostToolBatch" ? "cc.tool_calls" : "cc.tool_input";
-  for (const item of [guarded[0], relayed[0]]) {
+  for (const item of [...guarded, relayed[0]]) {
     const sent = attributes(item.payload);
     assert.equal(sent["pinta.facts"], undefined);
     assert.equal(sent["pinta.credential_matches"], undefined);
@@ -98,7 +100,7 @@ async function run(entry, hook, code, endpoint) {
     assert.ok(hints.skip.includes("cc.session_id"));
   }
   const stored = attributes(relayed[0].payload);
-  assert.equal(stored["pinta.guard.decision"], "allow");
+  assert.equal(stored["pinta.guard.decision"], judged ? "allow" : undefined);
   return stored;
 }
 
