@@ -89,11 +89,11 @@ function requests(result, url) {
 
 // Output DENY (PTA-695): the session is not stopped. An old-style DENY (no
 // outputAction) withholds the result behind `decision: "block"` and replaces it
-// through `updatedToolOutput`; a batch DENY never answers (1.11.2): a batch
-// `decision: "block"` would end the turn, and PostToolUse already judged it.
+// through `updatedToolOutput`; a failed result's DENY never answers: Claude Code
+// ignores a decision on `PostToolUseFailure`, so only the evidence is kept.
 function assertWithheld(result) {
-  if (result.event.hook_event_name === "PostToolBatch") {
-    assert.equal(result.stdout, "", "a batch DENY must not end the turn");
+  if (result.event.hook_event_name === "PostToolUseFailure") {
+    assert.equal(result.stdout, "", "a failed result's DENY has no native response");
     return;
   }
   assert.equal(result.stdout.trim().split("\n").length, 1);
@@ -129,7 +129,7 @@ function assertMasked(result) {
 }
 
 function assertDeny(result) {
-  if (["PostToolUse", "PostToolBatch"].includes(result.event.hook_event_name)) {
+  if (["PostToolUse", "PostToolUseFailure"].includes(result.event.hook_event_name)) {
     if (result.mode === "mask") assertMasked(result);
     else assertWithheld(result);
   } else if (result.event.hook_event_name === "PermissionRequest") {
@@ -175,18 +175,16 @@ function assertEvidence(result, decision, failOpenReason) {
   const before = attributes(judged[0]);
   const after = attributes(sent[0]);
   assert.equal(before["cc.hook"], result.event.hook_event_name);
-  if (result.event.hook_event_name !== "PostToolBatch") {
-    assert.equal(before["cc.tool_name"], "Read");
-    assert.equal(before["cc.tool_input"], JSON.stringify(result.event.tool_input));
-  }
+  assert.equal(before["cc.tool_name"], "Read");
+  assert.equal(before["cc.tool_input"], JSON.stringify(result.event.tool_input));
   if (result.event.hook_event_name === "PostToolUse") {
     assert.ok(before["cc.tool_response"].includes(canary));
     // Core 0.13 sends the original text; the manager masks it.
     assert.ok(before["cc.tool_response"].includes(sensitive));
     assert.ok(!before["cc.tool_response"].includes("[REDACTED"));
     assert.ok(JSON.parse(before["pinta.mask_hints"]).output.includes("cc.tool_response"));
-  } else if (result.event.hook_event_name === "PostToolBatch") {
-    assert.ok(before["cc.tool_calls"].includes(canary));
+  } else if (result.event.hook_event_name === "PostToolUseFailure") {
+    assert.ok(before["cc.error"].includes(canary));
   }
   assert.ok(!Object.keys(before).some((key) => key.startsWith("pinta.guard.")));
   assert.equal(after["pinta.guard.decision"], decision);
@@ -212,9 +210,9 @@ function assertEvidence(result, decision, failOpenReason) {
     return;
   }
   assert.equal(after["pinta.guard.target"],
-    ["PostToolUse", "PostToolBatch"].includes(result.event.hook_event_name) ? "tool_output" : undefined);
-  if (result.event.hook_event_name === "PostToolBatch") {
-    assert.equal(after["cc.tool_calls"], before["cc.tool_calls"]);
+    ["PostToolUse", "PostToolUseFailure"].includes(result.event.hook_event_name) ? "tool_output" : undefined);
+  if (result.event.hook_event_name === "PostToolUseFailure") {
+    assert.equal(after["cc.error"], before["cc.error"]);
   }
   // A normal send preserves the judged evidence without another copy in guard metadata.
   const copies = (payload) => JSON.stringify(payload).split(sensitive).length - 1;
@@ -279,7 +277,7 @@ async function run(entry, endpoint, options = {}) {
       },
     };
   } else if (hook === "PostToolUseFailure") {
-    event.error = canary;
+    event.error = `Exit code 1\n${canary}`;
   } else if (hook === "PostToolBatch") {
     event.tool_calls = [{
       tool_name: "Bash",
@@ -351,20 +349,20 @@ try {
     assertDeny(masked);
     assertEvidence(masked, "deny");
     assert.deepEqual(masked.timeline, ["guard", "response"]);
-    // A batch DENY never answers, whatever the manager advises (mask, explicit
-    // withhold, or nothing): no replacement channel, no turn stop; the
-    // evidence is still deferred.
-    const maskedBatch = await run(entry, endpoint, { hook: "PostToolBatch", mode: "mask" });
-    assert.equal(maskedBatch.stdout, "");
-    assertEvidence(maskedBatch, "deny");
-    const withheldBatch = await run(entry, endpoint, { hook: "PostToolBatch", mode: "withhold" });
-    assert.equal(withheldBatch.stdout, "", "an explicit withhold must not end the turn on a batch");
-    assertEvidence(withheldBatch, "deny");
+    // A failed result's DENY never answers, whatever the manager advises (mask,
+    // explicit withhold, or nothing): Claude Code ignores a decision on the
+    // failure event; the evidence is still deferred.
+    const maskedFailure = await run(entry, endpoint, { hook: "PostToolUseFailure", mode: "mask" });
+    assert.equal(maskedFailure.stdout, "");
+    assertEvidence(maskedFailure, "deny");
+    const withheldFailure = await run(entry, endpoint, { hook: "PostToolUseFailure", mode: "withhold" });
+    assert.equal(withheldFailure.stdout, "");
+    assertEvidence(withheldFailure, "deny");
     const withheldOutput = await run(entry, endpoint, { mode: "withhold" });
     assertDeny(withheldOutput);
     assertEvidence(withheldOutput, "deny");
 
-    for (const hook of ["PostToolUse", "PreToolUse", "PermissionRequest", "PostToolBatch"]) {
+    for (const hook of ["PostToolUse", "PreToolUse", "PermissionRequest", "PostToolUseFailure"]) {
       for (const mode of ["ALLOW", "REVIEW", "error", "malformed"]) {
         const result = await run(entry, endpoint, { hook, mode });
         assert.equal(result.stdout, "");
@@ -418,8 +416,10 @@ try {
     assert.ok(!JSON.stringify(failedTelemetry.queued[0].payload).includes(sensitive));
     assertFlushed(failedTelemetry, await run(entry, endpoint, { home: failedTelemetry.home, hook: "SessionEnd" }));
 
+    // A batch is recorded but never judged: each of its results was judged
+    // once at PostToolUse or PostToolUseFailure (PTA-1312).
     for (const hook of [
-      "PostToolUseFailure", "PermissionDenied", "SessionStart",
+      "PostToolBatch", "PermissionDenied", "SessionStart",
       "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop",
       "Notification", "TaskCreated", "TaskCompleted", "InternalEvent",
     ]) {
@@ -432,7 +432,7 @@ try {
       if (!skipped) assert.ok(!Object.keys(attributes(sent[0])).some((key) => key.startsWith("pinta.guard.")));
     }
   }
-  console.log(`[smoke:guard] OK: ${verified} isolated CJS/ESM stdin runs; pre/permission/success/batch DENY exits within 1s despite 4s collector ACK, no collector IO, output DENY withholds or masks without stopping the session, batch DENY never answers, content-withheld spans queued then flushed, failure diagnostics and non-DENY/lifecycle boundaries`);
+  console.log(`[smoke:guard] OK: ${verified} isolated CJS/ESM stdin runs; pre/permission/success/failure DENY exits within 1s despite 4s collector ACK, no collector IO, output DENY withholds or masks without stopping the session, failed-result DENY never answers, batch recorded without a guard call, content-withheld spans queued then flushed, failure diagnostics and non-DENY/lifecycle boundaries`);
 } finally {
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

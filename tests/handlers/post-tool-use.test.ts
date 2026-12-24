@@ -6,7 +6,7 @@ import {
 } from "@pinta-ai/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PintaConfig } from "../../src/core/config.js";
-import type { PostToolBatchEvent, PostToolUseEvent } from "../../src/core/types.js";
+import type { PostToolBatchEvent, PostToolUseEvent, PostToolUseFailureEvent } from "../../src/core/types.js";
 import * as guard from "../../src/core/guard.js";
 import * as shared from "../../src/handlers/shared.js";
 import { CC_MASK_GUIDANCE, handlePostToolUse, UPDATED_TOOL_OUTPUT_LIMIT } from "../../src/handlers/post-tool-use.js";
@@ -77,12 +77,21 @@ function maskResponse(extra: Record<string, unknown> = {}) {
   });
 }
 
+const FAILED_TEXT = `Exit code 1\n${CANARY}`;
+
+/** The failure event Claude Code fires for a tool call that errored. */
+function failure(event: PostToolUseEvent): PostToolUseFailureEvent {
+  const { tool_response: _output, ...base } = event;
+  return { ...base, hook_event_name: "PostToolUseFailure", error: FAILED_TEXT, is_interrupt: false };
+}
+
+/** The batch that follows: the same failed result as model-facing text, with no success flag. */
 function failedBatch(event: PostToolUseEvent): PostToolBatchEvent {
   const { tool_name, tool_input, tool_use_id, tool_response: _output, ...base } = event;
   return {
     ...base,
     hook_event_name: "PostToolBatch",
-    tool_calls: [{ tool_name, tool_input, tool_use_id, tool_response: `Exit code 1\n${CANARY}` }],
+    tool_calls: [{ tool_name, tool_input, tool_use_id, tool_response: FAILED_TEXT }],
   };
 }
 
@@ -498,50 +507,24 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(fs.existsSync(path.join(config.pluginData, "failed-spans.jsonl"))).toBe(false);
   });
 
-  it("keeps the nonblocking failure event observation-only", async () => {
-    const { tool_response: _output, ...base } = event;
-
-    expect(await handlePostToolUse({
-      ...base, hook_event_name: "PostToolUseFailure", error: CANARY, is_interrupt: true,
-    }, config)).toBe(0);
-
-    expect(guard.evaluateGuard).not.toHaveBeenCalled();
-    expect(writes).toEqual([]);
-    expect(requests.map((request) => request.url)).toEqual([TRACES_ENDPOINT]);
-    expect(attributes(requests[0].payload)).toMatchObject({
-      "cc.hook": "PostToolUseFailure",
-      "cc.error": CANARY,
-      "cc.is_interrupt": true,
-    });
-    expect(Object.keys(attributes(requests[0].payload)).some((key) => key.startsWith("pinta.guard."))).toBe(false);
-  });
-
-  it.each(["string", "content blocks"])("judges original batch output and defers a DENY without a native response when the manager gives no outputAction (%s)", async (shape) => {
-    const batch = failedBatch(event);
-    if (shape === "content blocks") {
-      batch.tool_calls[0].tool_response = [{ type: "text", text: `Exit code 1\n${CANARY}` }];
-    }
-    batch.tool_calls.push({
-      tool_name: "Read", tool_use_id: "read-2",
-      tool_input: { file_path: "benign.txt" }, tool_response: "Harmless result",
-    });
+  it("judges a failed result once and defers a DENY without a native response", async () => {
+    const failed = failure(event);
     guardReply = async () => response("DENY");
 
-    expect(await handlePostToolUse(batch, config)).toBe(0);
+    expect(await handlePostToolUse(failed, config)).toBe(0);
 
     expect(guard.evaluateGuard).toHaveBeenCalledOnce();
-    // A batch never answers (PostToolUse already judged each successful
-    // result and a batch block would end the turn); the DENY evidence is
-    // still deferred.
+    // Claude Code ignores a decision on this event, so nothing is printed; the
+    // DENY evidence is still deferred.
     expect(writes).toEqual([]);
     expect(requests.map((request) => request.url)).toEqual([GUARD_ENDPOINT]);
     const judged = requests[0].payload;
     expect(attributes(judged)).toMatchObject({
-      "cc.hook": "PostToolBatch",
-      "cc.tool_calls": JSON.stringify(batch.tool_calls),
+      "cc.hook": "PostToolUseFailure",
+      "cc.error": FAILED_TEXT,
+      "cc.is_interrupt": false,
     });
     expect(attributes(judged)["cc.tool_response"]).toBeUndefined();
-    expect(attributes(judged)["cc.error"]).toBeUndefined();
     expect(Object.keys(attributes(judged)).some((key) => key.startsWith("pinta.guard."))).toBe(false);
     const queued = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(queued).toHaveLength(1);
@@ -552,7 +535,7 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(attributes(deferred)).toMatchObject({
       "pinta.guard.decision": "deny",
       "pinta.guard.target": "tool_output",
-      "cc.tool_calls": JSON.stringify(batch.tool_calls),
+      "cc.error": FAILED_TEXT,
     });
     expect(attributes(queued[0].payload)).toMatchObject({
       "pinta.guard.decision": "deny",
@@ -562,75 +545,92 @@ describe("handlePostToolUse — native output enforcement", () => {
     expect(shared.sendPayload).not.toHaveBeenCalled();
   });
 
-  it("ignores mask advice on a batch DENY: no replacement channel, no turn stop, evidence deferred", async () => {
-    guardReply = async () => maskResponse();
+  it.each(["mask", "withhold"])("never answers a failed result, whatever the manager advises (%s)", async (advice) => {
+    guardReply = async () => advice === "mask"
+      ? maskResponse()
+      : response("DENY", { evaluationId: EVALUATION_ID, outputAction: "withhold" });
 
-    expect(await handlePostToolUse(failedBatch(event), config)).toBe(0);
-
-    expect(writes).toEqual([]);
-    expect(shared.deferPayload).toHaveBeenCalledOnce();
-    expect(shared.sendPayload).not.toHaveBeenCalled();
-    expect(JSON.stringify(new DiskRetryQueue(config.pluginData, "pinta-cc").readAll())).not.toContain(SENSITIVE);
-  });
-
-  it("never blocks a batch: an explicit withhold produces no native response and the turn goes on", async () => {
-    guardReply = async () => response("DENY", { evaluationId: EVALUATION_ID, outputAction: "withhold" });
-
-    expect(await handlePostToolUse(failedBatch(event), config)).toBe(0);
+    expect(await handlePostToolUse(
+      { ...failure(event), error: `${FAILED_TEXT}\nAuthorization: Bearer ${SENSITIVE}` }, config,
+    )).toBe(0);
 
     expect(writes).toEqual([]);
     expect(shared.deferPayload).toHaveBeenCalledOnce();
     expect(shared.sendPayload).not.toHaveBeenCalled();
     const queued = new DiskRetryQueue(config.pluginData, "pinta-cc").readAll();
     expect(queued).toHaveLength(1);
-    expect(attributes(vi.mocked(shared.deferPayload).mock.calls[0][0])).toMatchObject({
-      "cc.hook": "PostToolBatch",
-      "pinta.guard.decision": "deny",
-      "pinta.guard.target": "tool_output",
-    });
     expect(attributes(queued[0].payload)["pinta.source.content_withheld"]).toBe(true);
+    expect(JSON.stringify(queued)).not.toContain(SENSITIVE);
     expect(JSON.stringify(queued)).not.toContain(CANARY);
   });
 
-  it.each(["ALLOW", "REVIEW"])("preserves %s on batch output without a response", async (decision) => {
-    const batch = failedBatch(event);
+  it.each(["ALLOW", "REVIEW"])("preserves %s on a failed result without a response", async (decision) => {
     guardReply = async () => response(decision);
 
-    expect(await handlePostToolUse(batch, config)).toBe(0);
+    expect(await handlePostToolUse(failure(event), config)).toBe(0);
 
     expect(writes).toEqual([]);
     expect(requests.map((request) => request.url)).toEqual([GUARD_ENDPOINT, TRACES_ENDPOINT]);
     expect(attributes(requests[1].payload)).toMatchObject({
-      "cc.tool_calls": JSON.stringify(batch.tool_calls),
+      "cc.error": FAILED_TEXT,
       "pinta.guard.decision": decision.toLowerCase(),
       "pinta.guard.target": "tool_output",
     });
   });
 
-  it.each(["disabled", "missing endpoint"])("keeps %s batch-output guarding inactive", async (mode) => {
-    const batch = failedBatch(event);
+  it.each(["disabled", "missing endpoint"])("keeps %s failed-result guarding inactive", async (mode) => {
     if (mode === "disabled") vi.stubEnv("PINTA_GUARD_DISABLED", "1");
     else vi.stubEnv("PINTA_GUARD_ENDPOINT", undefined);
 
-    expect(await handlePostToolUse(batch, config)).toBe(0);
+    expect(await handlePostToolUse(failure(event), config)).toBe(0);
 
     expect(writes).toEqual([]);
     expect(requests.map((request) => request.url)).toEqual([TRACES_ENDPOINT]);
-    expect(attributes(requests[0].payload)["cc.tool_calls"]).toBe(JSON.stringify(batch.tool_calls));
+    expect(attributes(requests[0].payload)["cc.error"]).toBe(FAILED_TEXT);
     expect(Object.keys(attributes(requests[0].payload)).some((key) => key.startsWith("pinta.guard."))).toBe(false);
   });
 
-  it("finishes a batch-output DENY even when queue persistence throws", async () => {
+  it("finishes a failed-result DENY even when queue persistence throws", async () => {
     guardReply = async () => response("DENY", { evaluationId: EVALUATION_ID, outputAction: "withhold" });
     vi.mocked(shared.deferPayload).mockImplementationOnce(() => {
-      throw new Error("batch-output queue unavailable");
+      throw new Error("failed-result queue unavailable");
     });
 
-    expect(await handlePostToolUse(failedBatch(event), config)).toBe(0);
+    expect(await handlePostToolUse(failure(event), config)).toBe(0);
 
     expect(writes).toEqual([]);
     expect(requests.map((request) => request.url)).toEqual([GUARD_ENDPOINT]);
-    expect(errors.join("")).toContain("batch-output queue unavailable");
+    expect(errors.join("")).toContain("failed-result queue unavailable");
     expect(shared.sendPayload).not.toHaveBeenCalled();
+  });
+
+  it.each(["string", "content blocks"])("records a batch without judging it again (%s)", async (shape) => {
+    const batch = failedBatch(event);
+    if (shape === "content blocks") {
+      batch.tool_calls[0].tool_response = [{ type: "text", text: FAILED_TEXT }];
+    }
+    batch.tool_calls.push({
+      tool_name: "Read", tool_use_id: "read-2",
+      tool_input: { file_path: "benign.txt" }, tool_response: "Harmless result",
+    });
+    // Would be a DENY if asked: every result here was already judged at
+    // PostToolUse or PostToolUseFailure, so the batch must not ask.
+    guardReply = async () => response("DENY");
+
+    expect(await handlePostToolUse(batch, config)).toBe(0);
+
+    expect(guard.evaluateGuard).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    expect(requests.map((request) => request.url)).toEqual([TRACES_ENDPOINT]);
+    const sent = attributes(requests[0].payload);
+    expect(sent).toMatchObject({
+      "cc.hook": "PostToolBatch",
+      "cc.tool_calls": JSON.stringify(batch.tool_calls),
+    });
+    // The manager masks the stored batch from these hints, guard call or not.
+    expect(JSON.parse(String(sent["pinta.mask_hints"])).output).toContain("cc.tool_calls");
+    expect(Object.keys(sent).some((key) => key.startsWith("pinta.guard."))).toBe(false);
+    expect(shared.deferPayload).not.toHaveBeenCalled();
+    expect(new DiskRetryQueue(config.pluginData, "pinta-cc").readAll()).toEqual([]);
   });
 });
